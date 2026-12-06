@@ -56,7 +56,7 @@ def number(v, lo=0.0, hi=1e9):
 
 
 class Board:
-    def __init__(self, names, pinned="auto", rotation=None, clock=time.time, peaks=None):
+    def __init__(self, names, pinned="auto", rotation=None, clock=time.time, peaks=None, layout_file=""):
         self.names = list(names)
         if not self.names:
             raise ValueError("a board needs at least one node")
@@ -66,10 +66,15 @@ class Board:
         self.seen = {}
         self.hist = {n: deque(maxlen=layouts.HIST) for n in self.names}
         self.pinned = pinned
+        self.layout_file = layout_file
         self.rotation = rotation or list(layouts.LAYOUTS)
         self.started = clock()
         self.peaks = peaks if peaks is not None else _peaks.Peaks(clock=clock)
         self.ticks = 0      # numbers tick() calls, so the peaks can tell consecutive ticks from skipped ones
+        if self.pinned == "auto" and self.layout_file:
+            saved = load_saved_layout(self.layout_file)
+            if saved is not None:
+                self.pinned = saved
 
     def ingest(self, body):
         """Store one agent report; returns an error string or None."""
@@ -174,10 +179,12 @@ class Board:
         now = self.clock() if now is None else now
         return self.rotation[int((now - self.started) // ROTATE_S) % len(self.rotation)]
 
-    def pin(self, name):
+    def pin(self, name, persist=True):
         if name != "auto" and name not in layouts.LAYOUTS:
             return False
         self.pinned = name
+        if persist and self.layout_file:
+            save_layout(self.layout_file, name)
         return True
 
     def frame(self):
@@ -414,6 +421,31 @@ def render_loop(board, relay, dimmer=None):
         time.sleep(max(0.0, TICK_S - (time.time() - started)))
 
 
+def layout_state_path(state_file):
+    """Sibling file beside --state-file that remembers a pinned layout across restarts."""
+    if not state_file:
+        return ""
+    return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(state_file))), "layout")
+
+
+def load_saved_layout(path):
+    try:
+        name = open(path).read().strip()
+    except OSError:
+        return None
+    return name if (name == "auto" or name in layouts.LAYOUTS) else None
+
+
+def save_layout(path, name):
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write(name + "\n")
+        os.replace(tmp, path)
+    except OSError as err:
+        print(f"layout save failed: {err}", flush=True)
+
+
 def read_key(path):
     with open(os.path.expanduser(path)) as f:
         key = f.read().strip()
@@ -444,15 +476,16 @@ def main():
     ap.add_argument("--ha-lights", default=os.environ.get("BOARD_HA_LIGHTS", ""),
                     help="Home Assistant lights to watch: area:<id> (e.g. area:office) or comma-separated entity IDs")
     ap.add_argument("--ha-sun", default=os.environ.get("BOARD_HA_SUN", ha_dim.DEFAULT_SUN_ENTITY),
-                    help="Home Assistant sun entity ID (default sun.sun)")
+                    help="optional Home Assistant sun entity ID (e.g. sun.sun); empty dims whenever lights are off")
     args = ap.parse_args()
 
     names = [n.strip() for n in args.nodes.split(",") if n.strip()]
     if not names:
         raise SystemExit("--nodes names no node")
-    board = Board(names, peaks=_peaks.Peaks(args.state_file))
-    if not board.pin(args.layout):
-        raise SystemExit(f"unknown layout {args.layout!r}")
+    board = Board(names, peaks=_peaks.Peaks(args.state_file), layout_file=layout_state_path(args.state_file))
+    if args.layout != "auto":
+        if not board.pin(args.layout, persist=False):
+            raise SystemExit(f"unknown layout {args.layout!r}")
     Handler.board, Handler.key = board, read_key(args.ingest_key_file)
     relay = Relay(args.relay, read_key(args.relay_key_file)) if args.relay else None
     try:
@@ -466,7 +499,8 @@ def main():
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     dim_desc = args.dim or "off"
     if isinstance(dimmer, ha_dim.HADimmer):
-        dim_desc = f"ha({args.ha_lights}, {args.ha_sun})@{dimmer.level}:{dimmer.floor}" + (
+        watch = f"{args.ha_lights}, {args.ha_sun}" if args.ha_sun else args.ha_lights
+        dim_desc = f"ha({watch})@{dimmer.level}:{dimmer.floor}" + (
             f" fallback {args.dim} {args.tz}" if dimmer.fallback else ""
         )
     elif args.dim:

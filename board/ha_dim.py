@@ -1,13 +1,19 @@
 """Home Assistant driven night-mode dimmer for the cluster board.
 
 Subscribes to Home Assistant's WebSocket API using `render_template` so the board
-tracks both `sun.sun` (sunset to sunrise) and either an entire Home Assistant area
-(e.g. `area:office`) or an explicit list of light entity IDs (`light.a,light.b`):
+tracks either an entire Home Assistant area (e.g. `area:office`) or an explicit
+list of light entity IDs (`light.a,light.b`), with optional `sun.sun` gating:
 
-  - sun above_horizon (daytime)               -> day mode (factor 1.0)
-  - sun below_horizon and any watched light on -> day mode (factor 1.0)
-  - sun below_horizon and no watched light on  -> night mode (factor = level, floor)
-  - HA unavailable / unknown past stale window -> fallback Dimmer schedule (or 1.0)
+  Default (lights-only, no sun entity):
+    - any watched light on                       -> day mode (factor 1.0)
+    - all watched lights off                     -> night mode (factor = level, floor)
+
+  Optional sun gating (when `sun_entity` is set, e.g. `sun.sun`):
+    - sun above_horizon (daytime)                -> day mode (factor 1.0)
+    - sun below_horizon and any watched light on -> day mode (factor 1.0)
+    - sun below_horizon and no watched light on  -> night mode (factor = level, floor)
+
+  - HA unavailable / unknown past stale window   -> fallback Dimmer schedule (or 1.0)
 """
 from __future__ import annotations
 
@@ -18,7 +24,7 @@ import time
 from urllib.parse import urlparse, urlunparse
 
 DEFAULT_FLOOR = 40
-DEFAULT_SUN_ENTITY = "sun.sun"
+DEFAULT_SUN_ENTITY = ""
 DEFAULT_STALE_S = 60.0
 
 _LEVEL_SPEC = re.compile(r"^@?(\d(?:\.\d+)?)(?::(\d{1,3}))?$")
@@ -62,15 +68,24 @@ def parse_lights_spec(spec: str) -> tuple[str, str | list[str]]:
 def build_template(lights_spec: str, sun_entity: str = DEFAULT_SUN_ENTITY) -> str:
     """Build the Jinja template evaluated and tracked live by Home Assistant."""
     sun = (sun_entity or "").strip()
-    if not _ENTITY_ID.match(sun):
+    if sun and not _ENTITY_ID.match(sun):
         raise ValueError(f"invalid Home Assistant sun entity id {sun!r}")
     kind, target = parse_lights_spec(lights_spec)
     if kind == "area":
+        if not sun:
+            return (
+                f"{{% set ls = area_entities('{target}') | select('match', '^light\\\\.') | list %}}"
+                f"{{% if ls | count == 0 %}}unknown"
+                f"{{% else %}}{{{{ 'night' if (ls | select('is_state', 'on') | list | count) == 0 else 'day' }}}}"
+                f"{{% endif %}}"
+            )
         lights_expr = f"area_entities('{target}') | select('match', '^light\\\\.') | select('is_state', 'on') | list | count"
     else:
         assert isinstance(target, list)
         quoted = ", ".join(f"'{e}'" for e in target)
         lights_expr = f"[{quoted}] | select('is_state', 'on') | list | count"
+        if not sun:
+            return f"{{{{ 'night' if ({lights_expr}) == 0 else 'day' }}}}"
     return (
         f"{{% set sun = states('{sun}') %}}"
         f"{{% if sun == 'above_horizon' %}}day"
@@ -193,7 +208,8 @@ class HADimmer:
             with self._lock:
                 self._connected = True
                 self._disconnected_at = None
-            self._log(f"ha dim: connected to {self.ws_endpoint} ({self.lights}, {self.sun_entity})")
+            watch = f"{self.lights}, {self.sun_entity}" if self.sun_entity else self.lights
+            self._log(f"ha dim: connected to {self.ws_endpoint} ({watch})")
 
             while not self._stop.is_set():
                 raw = ws.recv()
@@ -257,5 +273,5 @@ class HADimmer:
             "factor": self.factor(ts),
             "ha_connected": connected,
             "lights": self.lights,
-            "sun": self.sun_entity,
+            "sun": self.sun_entity or None,
         }

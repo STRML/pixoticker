@@ -71,14 +71,21 @@ class SpecsAndTemplates(unittest.TestCase):
                 ha_dim.parse_level_spec(bad)
 
     def test_build_template_for_area_and_entities(self):
+        # Default ignores sunrise/sunset and dims strictly from light states.
         area_tpl = ha_dim.build_template("area:office")
-        self.assertIn("states('sun.sun')", area_tpl)
-        self.assertIn("above_horizon", area_tpl)
-        self.assertIn("below_horizon", area_tpl)
+        self.assertNotIn("sun.sun", area_tpl)
         self.assertIn("area_entities('office')", area_tpl)
+        self.assertIn("ls | count == 0", area_tpl)
 
         ent_tpl = ha_dim.build_template("light.desk, light.ceiling")
+        self.assertNotIn("sun.sun", ent_tpl)
         self.assertIn("['light.desk', 'light.ceiling']", ent_tpl)
+
+        # Optional sun gating still works when explicitly configured.
+        sun_tpl = ha_dim.build_template("area:office", sun_entity="sun.sun")
+        self.assertIn("states('sun.sun')", sun_tpl)
+        self.assertIn("above_horizon", sun_tpl)
+        self.assertIn("below_horizon", sun_tpl)
 
         for bad in ("", "area:bad space", "area:x';drop", "not_an_entity", "light.ok,bad"):
             with self.assertRaises(ValueError):
@@ -224,7 +231,7 @@ class HADimmerSession(unittest.TestCase):
                 ha_url="http://homeassistant:8123",
                 ha_token_file=token_path,
                 ha_lights="light.office_back_left,light.office_front_left",
-                ha_sun="sun.sun",
+                ha_sun="",
                 dim="@0.2:35",
                 tz="UTC",
             )
@@ -232,8 +239,25 @@ class HADimmerSession(unittest.TestCase):
             self.assertIsInstance(d2, ha_dim.HADimmer)
             self.assertIsNone(d2.fallback)
             self.assertEqual((d2.level, d2.floor), (0.2, 35))
+            self.assertIsNone(d2.status()["sun"])
         finally:
             os.unlink(token_path)
+
+    def test_pinned_layout_persists_across_board_restarts(self):
+        with tempfile.TemporaryDirectory() as td:
+            layout_path = os.path.join(td, "layout")
+            b1 = boardmod.Board(["studio1"], layout_file=layout_path)
+            self.assertEqual(b1.pinned, "auto")
+            self.assertTrue(b1.pin("focus"))
+            self.assertEqual(boardmod.load_saved_layout(layout_path), "focus")
+
+            b2 = boardmod.Board(["studio1"], layout_file=layout_path)
+            self.assertEqual(b2.pinned, "focus")
+
+            # Unpinning back to auto persists too.
+            self.assertTrue(b2.pin("auto"))
+            b3 = boardmod.Board(["studio1"], layout_file=layout_path)
+            self.assertEqual(b3.pinned, "auto")
 
 
 if __name__ == "__main__":
