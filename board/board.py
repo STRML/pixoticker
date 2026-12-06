@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import ha_dim
 import layouts
 import peaks as _peaks
 import preview
@@ -249,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 30  # a client that stalls mid-request frees its thread instead of holding it forever
     board = None
     key = ""
+    dimmer = None
 
     def log_message(self, fmt, *args):
         pass
@@ -281,8 +283,11 @@ class Handler(BaseHTTPRequestHandler):
                            f"</figcaption></figure>" for n in layouts.LAYOUTS)
             return self._send(200, PAGE.replace("@FIGURES@", figs).encode(), "text/html; charset=utf-8")
         if u.path == "/state":
-            return self._json(200, {"layout": self.board.layout(), "pinned": self.board.pinned,
-                                    "nodes": [vars(n) | {"hist": len(n.hist)} for n in self.board.nodes()]})
+            state = {"layout": self.board.layout(), "pinned": self.board.pinned,
+                     "nodes": [vars(n) | {"hist": len(n.hist)} for n in self.board.nodes()]}
+            if self.dimmer is not None and hasattr(self.dimmer, "status"):
+                state["dim"] = self.dimmer.status()
+            return self._json(200, state)
         if u.path.startswith("/preview/") and u.path.endswith(".png"):
             name = u.path[len("/preview/"):-4]
             if name not in layouts.LAYOUTS:
@@ -429,9 +434,17 @@ def main():
     ap.add_argument("--state-file", default=os.environ.get("BOARD_STATE_FILE", ""),
                     help="where the learned peaks are saved, so a restart keeps them; empty keeps them in memory")
     ap.add_argument("--dim", default=os.environ.get("BOARD_DIM", ""),
-                    help="HH:MM-HH:MM@LEVEL[:FLOOR]: scale the panel's frames by LEVEL in that window, content never "
-                         "below FLOOR (default 40), e.g. 20:00-07:30@0.25")
+                    help="HH:MM-HH:MM@LEVEL[:FLOOR] (or @LEVEL[:FLOOR] with --ha-url): scale the panel's frames "
+                         "by LEVEL in night mode, content never below FLOOR (default 40), e.g. 20:00-07:30@0.25")
     ap.add_argument("--tz", default=os.environ.get("BOARD_TZ", "UTC"), help="time zone of --dim, e.g. America/New_York")
+    ap.add_argument("--ha-url", default=os.environ.get("BOARD_HA_URL", ""),
+                    help="Home Assistant base URL (e.g. http://homeassistant:8123) for live sun + lights night mode")
+    ap.add_argument("--ha-token-file", default=os.environ.get("BOARD_HA_TOKEN_FILE", ""),
+                    help="path to a Home Assistant long-lived access token file")
+    ap.add_argument("--ha-lights", default=os.environ.get("BOARD_HA_LIGHTS", ""),
+                    help="Home Assistant lights to watch: area:<id> (e.g. area:office) or comma-separated entity IDs")
+    ap.add_argument("--ha-sun", default=os.environ.get("BOARD_HA_SUN", ha_dim.DEFAULT_SUN_ENTITY),
+                    help="Home Assistant sun entity ID (default sun.sun)")
     args = ap.parse_args()
 
     names = [n.strip() for n in args.nodes.split(",") if n.strip()]
@@ -443,14 +456,52 @@ def main():
     Handler.board, Handler.key = board, read_key(args.ingest_key_file)
     relay = Relay(args.relay, read_key(args.relay_key_file)) if args.relay else None
     try:
-        dimmer = Dimmer(args.dim, args.tz) if args.dim else None
+        dimmer = build_dimmer(args)
     except ValueError as err:
         raise SystemExit(str(err))
+    Handler.dimmer = dimmer
+    if isinstance(dimmer, ha_dim.HADimmer):
+        dimmer.start()
     threading.Thread(target=render_loop, args=(board, relay, dimmer), daemon=True).start()
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
+    dim_desc = args.dim or "off"
+    if isinstance(dimmer, ha_dim.HADimmer):
+        dim_desc = f"ha({args.ha_lights}, {args.ha_sun})@{dimmer.level}:{dimmer.floor}" + (
+            f" fallback {args.dim} {args.tz}" if dimmer.fallback else ""
+        )
+    elif args.dim:
+        dim_desc = f"{args.dim} {args.tz}"
     print(f"board on {args.bind}:{args.port}, nodes {board.names}, relay {args.relay or 'off'}, "
-          f"dim {args.dim or 'off'} {args.tz if args.dim else ''}".rstrip(), flush=True)
+          f"dim {dim_desc}".rstrip(), flush=True)
     srv.serve_forever()
+
+
+def build_dimmer(args):
+    """Build either a schedule Dimmer, a Home Assistant HADimmer (with optional schedule fallback), or None."""
+    if not args.ha_url:
+        return Dimmer(args.dim, args.tz) if args.dim else None
+    if not args.ha_token_file:
+        raise ValueError("--ha-url requires --ha-token-file (or BOARD_HA_TOKEN_FILE)")
+    if not args.ha_lights:
+        raise ValueError("--ha-url requires --ha-lights (or BOARD_HA_LIGHTS)")
+    if not args.dim:
+        raise ValueError("--ha-url requires --dim (e.g. @0.25 or 20:00-07:30@0.25) for night level")
+    fallback = None
+    if "-" in args.dim:
+        fallback = Dimmer(args.dim, args.tz)
+        level, floor = fallback.level, fallback.floor
+    else:
+        level, floor = ha_dim.parse_level_spec(args.dim, default_floor=NIGHT_FLOOR)
+    token = read_key(args.ha_token_file)
+    return ha_dim.HADimmer(
+        url=args.ha_url,
+        token=token,
+        lights=args.ha_lights,
+        level=level,
+        floor=floor,
+        sun_entity=args.ha_sun,
+        fallback=fallback,
+    )
 
 
 if __name__ == "__main__":
