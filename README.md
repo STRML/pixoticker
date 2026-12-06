@@ -53,10 +53,12 @@ tools/
 board/              cluster status board: node agents post GPU, memory and token rates
   agent.py          per-Mac agent (stdlib, Python 3.9): ioreg GPU %, vm_stat memory %, mlx-serve rates
   board.py          ingest, layout rotation, LED-style preview gallery, pushes frames to the relay
+  ha_dim.py         optional Home Assistant WebSocket night-mode dimmer driven by room lights
   layouts.py        five 128x64 layouts for four nodes: rows cols quad spark focus
   preview.py        contact sheet of every layout against fixture clusters
   Dockerfile        one image for the relay and the board
   test_board.py     loopback checks (python3 board/test_board.py)
+  test_ha_dim.py    unit checks for HA night-mode dimming (python3 board/test_ha_dim.py)
 ```
 
 The examples push straight to the panel and send `PXT_RELAY_KEY` as
@@ -107,6 +109,13 @@ reconnect. Each pixel scales by its brightest channel, so its hue survives. Plai
 a level, so two colours 40 apart stay a whole step apart at any setting), so a live colour stays brighter than its
 idle variant. A pixel never gets brighter than it was, and anything under 50 (bar tracks,
 rules) fades as usual.
+
+For room-aware dimming instead of a fixed clock window, pass `--ha-url` (`BOARD_HA_URL`), `--ha-token-file`
+(`BOARD_HA_TOKEN_FILE`), and `--ha-lights` (`BOARD_HA_LIGHTS`, either `area:<id>` or a comma-separated list of light
+entity IDs). `board/ha_dim.py` subscribes to Home Assistant's WebSocket `render_template` stream and dims whenever
+all watched lights are off (add `--ha-sun sun.sun` / `BOARD_HA_SUN=sun.sun` to restrict dimming to after sunset).
+`BOARD_DIM` still sets the dim level and floor (`@0.25` or `@0.25:55`), or a full `HH:MM-HH:MM@level` fallback
+schedule used if Home Assistant is unreachable for more than 60 s.
 
 **Range bars.** The focus view draws a bar under the decode and prefill numbers: the live rate as a fraction of
 that node's usual peak, so 40 tok/s against a 200 tok/s peak reads as 20%. The board learns the peak by watching
