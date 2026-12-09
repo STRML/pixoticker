@@ -29,6 +29,9 @@ TEMP_POLL_S = 10.0       # temperatures move slowly; `latch sensors` costs about
 TEMP_STALE_S = 60.0      # a figure older than this is not reported
 TEMP_TIMEOUT_S = 3.0
 LATCH = "~/.local/bin/latch"
+LATCH_POLL_S = 5.0       # poll `latch view --json` for active/queued leases
+LATCH_STALE_S = 30.0
+LATCH_TIMEOUT_S = 2.0
 TP_POLL_S = 5.0   # how often to look for a tensor-parallel worker process
 NAMES = re.compile(r"^[a-z0-9._-]{1,16}$")
 
@@ -301,6 +304,72 @@ class TempWatch:
         return self.value if self.at is not None and now - self.at <= TEMP_STALE_S else None
 
 
+def parse_latch_view(text):
+    """Parse `latch view --json` into the compact dict mlx-router's /ingest expects, or None."""
+    try:
+        doc = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    jobs = []
+    jobs_raw = doc.get("jobs")
+    if isinstance(jobs_raw, list):
+        for j in jobs_raw:
+            if len(jobs) >= 8:
+                break
+            if not isinstance(j, dict) or j.get("complete") is True:
+                continue
+            name = j.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            item = {
+                "name": name.strip()[:120],
+                "state": str(j.get("state") or "running").strip()[:32] or "running",
+            }
+            cls = j.get("classification")
+            if isinstance(cls, str) and cls.strip():
+                item["classification"] = cls.strip()[:32]
+            pid = j.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                item["pid"] = pid
+            elapsed = j.get("elapsedSeconds")
+            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and math.isfinite(elapsed) and elapsed >= 0:
+                item["elapsed_s"] = round(float(elapsed), 1)
+            jobs.append(item)
+    pl = doc.get("processLatch")
+    return {
+        "process_latch": pl.strip()[:32] if isinstance(pl, str) and pl.strip() else None,
+        "isolated": bool(doc.get("isolatedTaskRunning")),
+        "jobs": jobs,
+    }
+
+
+def read_latch_view(latch=LATCH):
+    """Run `latch view --json`; None when Latch is missing, slow, or fails."""
+    try:
+        out = subprocess.run([os.path.expanduser(latch), "view", "--json"], capture_output=True, text=True,
+                             timeout=LATCH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_latch_view(out.stdout) if out.returncode == 0 else None
+
+
+class LatchWatch:
+    """Active/queued Latch scheduler jobs, polled at most every LATCH_POLL_S seconds."""
+
+    def __init__(self, reader=None):
+        self.reader, self.value, self.at, self.next = reader or read_latch_view, None, None, 0.0
+
+    def check(self, now):
+        if now >= self.next:
+            self.next = now + LATCH_POLL_S
+            value = self.reader()
+            if value is not None:
+                self.value, self.at = value, now
+        return self.value if self.at is not None and now - self.at <= LATCH_STALE_S else None
+
+
 def memory():
     """(used GiB, total GiB). Used is total minus free, inactive, speculative and
     purgeable pages, which is what Activity Monitor calls Memory Used."""
@@ -464,7 +533,7 @@ def main():
     key = read_key(args.key_file)
     rates = Rates()
     watch = TpWatch(args.name)
-    temps, cpu = TempWatch(), CpuLoad()
+    temps, cpu, latch = TempWatch(), CpuLoad(), LatchWatch()
     failing = False
     refusals = RefusalLog()
     while True:
@@ -478,6 +547,9 @@ def main():
             body["temp"] = temps.check(started)
             body["watts"] = read_watts()
             body["cpu"] = cpu.percent()
+            latch_state = latch.check(started)
+            if latch_state is not None:
+                body["latch"] = latch_state
             post(args.board, key, body)
             if failing:
                 print("board reachable again", flush=True)

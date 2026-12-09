@@ -5,6 +5,7 @@ The agent reads them (`latch sensors`, the SMC, the kernel's CPU counters), the 
 the layouts that have room draw them.
 """
 import ctypes
+import json
 import os
 import stat
 import struct
@@ -57,6 +58,34 @@ class ParseAndRead(unittest.TestCase):
         finally:
             agent.TEMP_TIMEOUT_S = old
         self.assertEqual(agent.read_gpu_temp(slow), 45.9)      # the same script, given time, answers
+
+    def test_latch_view_parses_active_jobs_and_skips_completed(self):
+        sample = json.dumps({
+            "processLatch": "shared",
+            "isolatedTaskRunning": False,
+            "jobs": [
+                {"name": "hold-borrow-studio4", "state": "running", "classification": "ordinary",
+                 "pid": 82470, "elapsedSeconds": 964.28, "complete": False},
+                {"name": "done-job", "state": "complete", "complete": True},
+            ],
+        })
+        parsed = agent.parse_latch_view(sample)
+        self.assertEqual(parsed, {
+            "process_latch": "shared",
+            "isolated": False,
+            "jobs": [{"name": "hold-borrow-studio4", "state": "running",
+                      "classification": "ordinary", "pid": 82470, "elapsed_s": 964.3}],
+        })
+        self.assertIsNone(agent.parse_latch_view("not-json"))
+        path = self.fake_latch(f'[ "$1" = view ] && [ "$2" = --json ] && printf %s \'{sample}\'')
+        self.assertEqual(agent.read_latch_view(path), parsed)
+        calls = []
+        watch = agent.LatchWatch(reader=lambda: (calls.append(1), parsed)[1])
+        self.assertEqual(watch.check(100.0), parsed)
+        self.assertEqual(watch.check(102.0), parsed)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(watch.check(106.0), parsed)
+        self.assertEqual(len(calls), 2)
 
 
 class TempWatchTests(unittest.TestCase):
