@@ -87,6 +87,15 @@ class ParseAndRead(unittest.TestCase):
         self.assertEqual(watch.check(106.0), parsed)
         self.assertEqual(len(calls), 2)
 
+    def test_hardware_detection_parses_agx_and_normalizes_chip(self):
+        agx = '{\n  "model" = "Apple M5 Max"\n  "gpu-core-count" = 40\n}\n'
+        self.assertEqual(agent.parse_ioreg_agx(agx), ("M5 Max", 40))
+        self.assertEqual(agent.normalize_chip("Apple M5 Ultra"), "M5 Ultra")
+        hw = agent.detect_hardware()
+        self.assertIsInstance(hw, dict)
+        if "cpu_cores" in hw:
+            self.assertGreater(hw["cpu_cores"], 0)
+
 
 class TempWatchTests(unittest.TestCase):
     def reader(self, values):

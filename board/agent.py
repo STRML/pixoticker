@@ -521,6 +521,72 @@ def post(board, key, body):
         r.read()
 
 
+def normalize_chip(raw):
+    text = (raw or "").strip()
+    if text.lower().startswith("apple "):
+        text = text[6:].strip()
+    return text[:64] if text else None
+
+
+def parse_ioreg_agx(text):
+    """Extract (chip, gpu_cores) from `ioreg -r -d 1 -c AGXAccelerator`."""
+    chip, gpu_cores = None, None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if gpu_cores is None and s.startswith('"gpu-core-count"'):
+            _, _, rhs = s.partition("=")
+            try:
+                val = int(rhs.strip())
+                if val > 0:
+                    gpu_cores = val
+            except ValueError:
+                pass
+        elif chip is None and s.startswith('"model"'):
+            _, _, rhs = s.partition("=")
+            chip = normalize_chip(rhs.strip().strip('"'))
+    return chip, gpu_cores
+
+
+def detect_hardware():
+    """One-shot host hardware probe (chip, cpu_cores, gpu_cores); omits anything unavailable."""
+    info = {}
+    if sys.platform == "darwin":
+        try:
+            brand = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                                   capture_output=True, text=True, timeout=2.0)
+            if brand.returncode == 0:
+                chip = normalize_chip(brand.stdout)
+                if chip:
+                    info["chip"] = chip
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            ncpu = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.ncpu"],
+                                  capture_output=True, text=True, timeout=2.0)
+            if ncpu.returncode == 0:
+                n = int(ncpu.stdout.strip())
+                if n > 0:
+                    info["cpu_cores"] = n
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        try:
+            agx = subprocess.run(["/usr/sbin/ioreg", "-r", "-d", "1", "-c", "AGXAccelerator"],
+                                 capture_output=True, text=True, timeout=2.0)
+            if agx.returncode == 0:
+                agx_chip, gpu_cores = parse_ioreg_agx(agx.stdout)
+                if agx_chip and "chip" not in info:
+                    info["chip"] = agx_chip
+                if gpu_cores:
+                    info["gpu_cores"] = gpu_cores
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if "cpu_cores" not in info:
+        n = os.cpu_count()
+        if n and n > 0:
+            info["cpu_cores"] = n
+    return info
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True, help="node label on the board, e.g. studio1")
@@ -534,6 +600,7 @@ def main():
     rates = Rates()
     watch = TpWatch(args.name)
     temps, cpu, latch = TempWatch(), CpuLoad(), LatchWatch()
+    hw_info = detect_hardware()
     failing = False
     refusals = RefusalLog()
     while True:
@@ -544,6 +611,8 @@ def main():
             measured = rates.update(fetched, started)
             body = report(args.name, measured, used, total, gpu_percent())
             body.update(watch.check(started, measured["serving"]))
+            if hw_info:
+                body.update(hw_info)
             body["temp"] = temps.check(started)
             body["watts"] = read_watts()
             body["cpu"] = cpu.percent()
